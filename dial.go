@@ -3,23 +3,35 @@ package conn
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"strings"
 	"time"
 
-	addrutil "github.com/libp2p/go-addr-util"
 	ci "github.com/libp2p/go-libp2p-crypto"
 	iconn "github.com/libp2p/go-libp2p-interface-conn"
 	ipnet "github.com/libp2p/go-libp2p-interface-pnet"
 	lgbl "github.com/libp2p/go-libp2p-loggables"
 	peer "github.com/libp2p/go-libp2p-peer"
-	transport "github.com/libp2p/go-libp2p-transport"
+	tpt "github.com/libp2p/go-libp2p-transport"
+	smux "github.com/libp2p/go-stream-muxer"
 	ma "github.com/multiformats/go-multiaddr"
-	manet "github.com/multiformats/go-multiaddr-net"
 	msmux "github.com/multiformats/go-multistream"
 )
 
-type WrapFunc func(transport.Conn) transport.Conn
+// DialTimeout is the maximum duration a Dial is allowed to take.
+// This includes the time between dialing the raw network connection,
+// protocol selection as well the handshake, if applicable.
+var DialTimeout = 60 * time.Second
+
+// dialTimeoutErr occurs when the DialTimeout is exceeded.
+type dialTimeoutErr struct{}
+
+func (dialTimeoutErr) Error() string   { return "deadline exceeded" }
+func (dialTimeoutErr) Temporary() bool { return true }
+func (dialTimeoutErr) Timeout() bool   { return true }
+
+// The WrapFunc is used to wrap a tpt.Conn.
+// It must not block.
+type WrapFunc func(tpt.Conn) tpt.Conn
 
 // Dialer is an object that can open connections. We could have a "convenience"
 // Dial function as before, but it would have many arguments, as dialing is
@@ -33,7 +45,7 @@ type Dialer struct {
 
 	// Dialers are the sub-dialers usable by this dialer
 	// selected in order based on the address being dialed
-	Dialers []transport.Dialer
+	Dialers []tpt.Dialer
 
 	// PrivateKey used to initialize a secure connection.
 	// Warning: if PrivateKey is nil, connection will not be secured.
@@ -47,15 +59,18 @@ type Dialer struct {
 	// Wrapper to wrap the raw connection (optional)
 	Wrapper WrapFunc
 
-	fallback transport.Dialer
+	fallback tpt.Dialer
+
+	streamMuxer smux.Transport
 }
 
-func NewDialer(p peer.ID, pk ci.PrivKey, wrap WrapFunc) *Dialer {
+func NewDialer(p peer.ID, pk ci.PrivKey, wrap WrapFunc, sm smux.Transport) *Dialer {
 	return &Dialer{
-		LocalPeer:  p,
-		PrivateKey: pk,
-		Wrapper:    wrap,
-		fallback:   new(transport.FallbackDialer),
+		LocalPeer:   p,
+		PrivateKey:  pk,
+		Wrapper:     wrap,
+		fallback:    new(tpt.FallbackDialer),
+		streamMuxer: sm,
 	}
 }
 
@@ -69,10 +84,9 @@ func (d *Dialer) String() string {
 // Example: d.DialAddr(ctx, peer.Addresses()[0], peer)
 func (d *Dialer) Dial(ctx context.Context, raddr ma.Multiaddr, remote peer.ID) (iconn.Conn, error) {
 	logdial := lgbl.Dial("conn", d.LocalPeer, remote, nil, raddr)
+	defer log.EventBegin(ctx, "connDial", logdial).Done()
 	logdial["encrypted"] = (d.PrivateKey != nil) // log wether this will be an encrypted dial or not.
 	logdial["inPrivNet"] = (d.Protector != nil)
-
-	defer log.EventBegin(ctx, "connDial", logdial).Done()
 
 	if d.Protector == nil && ipnet.ForcePrivateNetwork {
 		log.Error("tried to dial with no Private Network Protector but usage" +
@@ -80,37 +94,37 @@ func (d *Dialer) Dial(ctx context.Context, raddr ma.Multiaddr, remote peer.ID) (
 		return nil, ipnet.ErrNotInPrivateNetwork
 	}
 
-	var connOut iconn.Conn
-	var errOut error
-	done := make(chan struct{})
+	c, err := d.doDial(ctx, raddr, remote)
+	if err != nil {
+		logdial["error"] = err.Error()
+		logdial["dial"] = "failure"
+		return nil, err
+	}
+	logdial["dial"] = "success"
+	return c, nil
+}
 
-	// do it async to ensure we respect don contexteone
+func (d *Dialer) doDial(ctx context.Context, raddr ma.Multiaddr, remote peer.ID) (iconn.Conn, error) {
+	rawConn, err := d.rawConnDial(ctx, raddr, remote)
+	if err != nil {
+		return nil, err
+	}
+
+	done := make(chan connOrErr, 1)
+	// do it async to ensure we respect the context
 	go func() {
-		defer func() {
-			select {
-			case done <- struct{}{}:
-			case <-ctx.Done():
-			}
-		}()
-
-		maconn, err := d.rawConnDial(ctx, raddr, remote)
-		if err != nil {
-			errOut = err
-			return
-		}
-
 		if d.Protector != nil {
-			pconn, err := d.Protector.Protect(maconn)
+			var pconn tpt.Conn
+			pconn, err = d.Protector.Protect(rawConn)
 			if err != nil {
-				maconn.Close()
-				errOut = err
+				done <- connOrErr{err: err}
 				return
 			}
-			maconn = pconn
+			rawConn = pconn
 		}
 
 		if d.Wrapper != nil {
-			maconn = d.Wrapper(maconn)
+			rawConn = d.Wrapper(rawConn)
 		}
 
 		cryptoProtoChoice := SecioTag
@@ -118,63 +132,43 @@ func (d *Dialer) Dial(ctx context.Context, raddr ma.Multiaddr, remote peer.ID) (
 			cryptoProtoChoice = NoEncryptionTag
 		}
 
-		maconn.SetReadDeadline(time.Now().Add(NegotiateReadTimeout))
+		if err := msmux.SelectProtoOrFail(cryptoProtoChoice, rawConn); err != nil {
+			done <- connOrErr{err: err}
+			return
+		}
 
-		err = msmux.SelectProtoOrFail(cryptoProtoChoice, maconn)
+		c, err := newSingleConn(ctx, d.LocalPeer, remote, d.PrivateKey, rawConn, d.streamMuxer, false)
 		if err != nil {
-			errOut = err
+			done <- connOrErr{err: err}
 			return
 		}
 
-		maconn.SetReadDeadline(time.Time{})
-
-		c, err := newSingleConn(ctx, d.LocalPeer, remote, maconn)
-		if err != nil {
-			maconn.Close()
-			errOut = err
-			return
-		}
-		if d.PrivateKey == nil || !iconn.EncryptConnections {
-			log.Warning("dialer %s dialing INSECURELY %s at %s!", d, remote, raddr)
-			connOut = c
-			return
-		}
-
-		c2, err := newSecureConn(ctx, d.PrivateKey, c)
-		if err != nil {
-			errOut = err
-			c.Close()
-			return
-		}
-
-		connOut = c2
+		done <- connOrErr{conn: c}
 	}()
 
+	var res connOrErr
 	select {
 	case <-ctx.Done():
-		logdial["error"] = ctx.Err().Error()
-		logdial["dial"] = "failure"
+		rawConn.Close()
 		return nil, ctx.Err()
-	case <-done:
-		// whew, finished.
+	case <-time.After(DialTimeout):
+		rawConn.Close()
+		return nil, &dialTimeoutErr{}
+	case res = <-done:
+		if res.err != nil {
+			rawConn.Close()
+		}
 	}
 
-	if errOut != nil {
-		logdial["error"] = errOut.Error()
-		logdial["dial"] = "failure"
-		return nil, errOut
-	}
-
-	logdial["dial"] = "success"
-	return connOut, nil
+	return res.conn, res.err
 }
 
-func (d *Dialer) AddDialer(pd transport.Dialer) {
+func (d *Dialer) AddDialer(pd tpt.Dialer) {
 	d.Dialers = append(d.Dialers, pd)
 }
 
 // returns dialer that can dial the given address
-func (d *Dialer) subDialerForAddr(raddr ma.Multiaddr) transport.Dialer {
+func (d *Dialer) subDialerForAddr(raddr ma.Multiaddr) tpt.Dialer {
 	for _, pd := range d.Dialers {
 		if pd.Matches(raddr) {
 			return pd
@@ -189,7 +183,7 @@ func (d *Dialer) subDialerForAddr(raddr ma.Multiaddr) transport.Dialer {
 }
 
 // rawConnDial dials the underlying net.Conn + manet.Conns
-func (d *Dialer) rawConnDial(ctx context.Context, raddr ma.Multiaddr, remote peer.ID) (transport.Conn, error) {
+func (d *Dialer) rawConnDial(ctx context.Context, raddr ma.Multiaddr, remote peer.ID) (tpt.Conn, error) {
 	if strings.HasPrefix(raddr.String(), "/ip4/0.0.0.0") {
 		log.Event(ctx, "connDialZeroAddr", lgbl.Dial("conn", d.LocalPeer, remote, nil, raddr))
 		return nil, fmt.Errorf("Attempted to connect to zero address: %s", raddr)
@@ -201,67 +195,4 @@ func (d *Dialer) rawConnDial(ctx context.Context, raddr ma.Multiaddr, remote pee
 	}
 
 	return sd.DialContext(ctx, raddr)
-}
-
-func pickLocalAddr(laddrs []ma.Multiaddr, raddr ma.Multiaddr) (laddr ma.Multiaddr) {
-	if len(laddrs) < 1 {
-		return nil
-	}
-
-	// make sure that we ONLY use local addrs that match the remote addr.
-	laddrs = manet.AddrMatch(raddr, laddrs)
-	if len(laddrs) < 1 {
-		return nil
-	}
-
-	// make sure that we ONLY use local addrs that CAN dial the remote addr.
-	// filter out all the local addrs that aren't capable
-	raddrIPLayer := ma.Split(raddr)[0]
-	raddrIsLoopback := manet.IsIPLoopback(raddrIPLayer)
-	raddrIsLinkLocal := manet.IsIP6LinkLocal(raddrIPLayer)
-	laddrs = addrutil.FilterAddrs(laddrs, func(a ma.Multiaddr) bool {
-		laddrIPLayer := ma.Split(a)[0]
-		laddrIsLoopback := manet.IsIPLoopback(laddrIPLayer)
-		laddrIsLinkLocal := manet.IsIP6LinkLocal(laddrIPLayer)
-		if laddrIsLoopback { // our loopback addrs can only dial loopbacks.
-			return raddrIsLoopback
-		}
-		if laddrIsLinkLocal {
-			return raddrIsLinkLocal // out linklocal addrs can only dial link locals.
-		}
-		return true
-	})
-
-	// TODO pick with a good heuristic
-	// we use a random one for now to prevent bad addresses from making nodes unreachable
-	// with a random selection, multiple tries may work.
-	return laddrs[rand.Intn(len(laddrs))]
-}
-
-// MultiaddrProtocolsMatch returns whether two multiaddrs match in protocol stacks.
-func MultiaddrProtocolsMatch(a, b ma.Multiaddr) bool {
-	ap := a.Protocols()
-	bp := b.Protocols()
-
-	if len(ap) != len(bp) {
-		return false
-	}
-
-	for i, api := range ap {
-		if api.Code != bp[i].Code {
-			return false
-		}
-	}
-
-	return true
-}
-
-// MultiaddrNetMatch returns the first Multiaddr found to match  network.
-func MultiaddrNetMatch(tgt ma.Multiaddr, srcs []ma.Multiaddr) ma.Multiaddr {
-	for _, a := range srcs {
-		if MultiaddrProtocolsMatch(tgt, a) {
-			return a
-		}
-	}
-	return nil
 }

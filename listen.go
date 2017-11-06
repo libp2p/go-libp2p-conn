@@ -15,8 +15,9 @@ import (
 	iconn "github.com/libp2p/go-libp2p-interface-conn"
 	ipnet "github.com/libp2p/go-libp2p-interface-pnet"
 	peer "github.com/libp2p/go-libp2p-peer"
-	transport "github.com/libp2p/go-libp2p-transport"
+	tpt "github.com/libp2p/go-libp2p-transport"
 	filter "github.com/libp2p/go-maddr-filter"
+	smux "github.com/libp2p/go-stream-muxer"
 	ma "github.com/multiformats/go-multiaddr"
 	msmux "github.com/multiformats/go-multistream"
 )
@@ -27,20 +28,22 @@ const (
 )
 
 var (
-	connAcceptBuffer     = 32
-	NegotiateReadTimeout = time.Second * 60
+	connAcceptBuffer  = 32
+	ConnAcceptTimeout = 60 * time.Second
 )
 
 // ConnWrapper is any function that wraps a raw multiaddr connection
-type ConnWrapper func(transport.Conn) transport.Conn
+type ConnWrapper func(tpt.Conn) tpt.Conn
 
 // listener is an object that can accept connections. It implements Listener
 type listener struct {
-	transport.Listener
+	tpt.Listener
 
 	local  peer.ID    // LocalPeer is the identity of the local Peer
 	privk  ic.PrivKey // private key to use to initialize secure conns
 	protec ipnet.Protector
+
+	streamMuxer smux.Transport
 
 	filters *filter.Filters
 
@@ -51,10 +54,12 @@ type listener struct {
 
 	mux *msmux.MultistreamMuxer
 
-	incoming chan connErr
+	incoming chan connOrErr
 
 	ctx context.Context
 }
+
+var _ iconn.Listener = &listener{}
 
 func (l *listener) teardown() error {
 	defer log.Debugf("listener closed: %s %s", l.local, l.Multiaddr())
@@ -74,41 +79,22 @@ func (l *listener) SetAddrFilters(fs *filter.Filters) {
 	l.filters = fs
 }
 
-type connErr struct {
-	conn transport.Conn
+type connOrErr struct {
+	conn iconn.Conn
 	err  error
 }
 
 // Accept waits for and returns the next connection to the listener.
-// Note that unfortunately this
-func (l *listener) Accept() (transport.Conn, error) {
-	for con := range l.incoming {
-		if con.err != nil {
-			return nil, con.err
-		}
-
-		c, err := newSingleConn(l.ctx, l.local, "", con.conn)
-		if err != nil {
-			con.conn.Close()
-			if l.catcher.IsTemporary(err) {
-				continue
-			}
-			return nil, err
-		}
-
-		if l.privk == nil || !iconn.EncryptConnections {
-			log.Warning("listener %s listening INSECURELY!", l)
-			return c, nil
-		}
-		sc, err := newSecureConn(l.ctx, l.privk, c)
-		if err != nil {
-			con.conn.Close()
-			log.Infof("ignoring conn we failed to secure: %s %s", err, c)
-			continue
-		}
-		return sc, nil
+func (l *listener) Accept() (iconn.Conn, error) {
+	if l.privk == nil || !iconn.EncryptConnections {
+		log.Warningf("listener %s listening INSECURELY!", l)
 	}
-	return nil, fmt.Errorf("listener is closed")
+
+	c, ok := <-l.incoming
+	if !ok {
+		return nil, fmt.Errorf("listener is closed")
+	}
+	return c.conn, c.err
 }
 
 func (l *listener) Addr() net.Addr {
@@ -149,64 +135,83 @@ func (l *listener) handleIncoming() {
 	defer wg.Done()
 
 	for {
-		maconn, err := l.Listener.Accept()
+		conn, err := l.Listener.Accept()
 		if err != nil {
 			if l.catcher.IsTemporary(err) {
 				continue
 			}
-
-			l.incoming <- connErr{err: err}
+			l.incoming <- connOrErr{err: err}
 			return
 		}
 
-		log.Debugf("listener %s got connection: %s <---> %s", l, maconn.LocalMultiaddr(), maconn.RemoteMultiaddr())
-
-		if l.filters != nil && l.filters.AddrBlocked(maconn.RemoteMultiaddr()) {
-			log.Debugf("blocked connection from %s", maconn.RemoteMultiaddr())
-			maconn.Close()
+		if l.filters != nil && l.filters.AddrBlocked(conn.RemoteMultiaddr()) {
+			log.Debugf("blocked connection from %s", conn.RemoteMultiaddr())
+			conn.Close()
 			continue
 		}
-		// If we have a wrapper func, wrap this conn
-		if l.wrapper != nil {
-			maconn = l.wrapper(maconn)
-		}
+
+		log.Debugf("listener %s got connection: %s <---> %s", l, conn.LocalMultiaddr(), conn.RemoteMultiaddr())
 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if l.protec != nil {
-				pc, err := l.protec.Protect(maconn)
-				if err != nil {
-					maconn.Close()
-					log.Warning("protector failed: ", err)
+
+			ctx, cancel := context.WithTimeout(l.ctx, ConnAcceptTimeout)
+			defer cancel()
+
+			done := make(chan struct{})
+			var singleConn iconn.Conn
+			go func() {
+				defer close(done)
+
+				if l.protec != nil {
+					pc, err := l.protec.Protect(conn)
+					if err != nil {
+						conn.Close()
+						log.Warning("protector failed: ", err)
+						return
+					}
+					conn = pc
 				}
-				maconn = pc
+
+				// If we have a wrapper func, wrap this conn
+				if l.wrapper != nil {
+					conn = l.wrapper(conn)
+				}
+
+				if _, _, err := l.mux.Negotiate(conn); err != nil {
+					log.Warning("incoming conn: negotiation of crypto protocol failed: ", err)
+					conn.Close()
+					return
+				}
+
+				singleConn, err = newSingleConn(ctx, l.local, "", l.privk, conn, l.streamMuxer, true)
+				if err != nil {
+					log.Warning("connection setup failed: ", err)
+					conn.Close()
+				}
+			}()
+
+			select {
+			case <-ctx.Done():
+				log.Warning("incoming conn: conn not established in time:", ctx.Err().Error())
+				conn.Close()
+			case <-done: // connection completed (or errored)
+				if singleConn != nil {
+					l.incoming <- connOrErr{conn: singleConn}
+				}
 			}
-
-			maconn.SetReadDeadline(time.Now().Add(NegotiateReadTimeout))
-			_, _, err = l.mux.Negotiate(maconn)
-			if err != nil {
-				log.Warning("incoming conn: negotiation of crypto protocol failed: ", err)
-				maconn.Close()
-				return
-			}
-
-			// clear read readline
-			maconn.SetReadDeadline(time.Time{})
-
-			l.incoming <- connErr{conn: maconn}
 		}()
 	}
 }
 
-func WrapTransportListener(ctx context.Context, ml transport.Listener, local peer.ID,
+func WrapTransportListener(ctx context.Context, ml tpt.Listener, local peer.ID, pstpt smux.Transport,
 	sk ic.PrivKey) (iconn.Listener, error) {
-	return WrapTransportListenerWithProtector(ctx, ml, local, sk, nil)
+	return WrapTransportListenerWithProtector(ctx, ml, local, sk, pstpt, nil)
 }
 
-func WrapTransportListenerWithProtector(ctx context.Context, ml transport.Listener, local peer.ID,
-	sk ic.PrivKey, protec ipnet.Protector) (iconn.Listener, error) {
-
+func WrapTransportListenerWithProtector(ctx context.Context, ml tpt.Listener, local peer.ID,
+	sk ic.PrivKey, pstpt smux.Transport, protec ipnet.Protector) (iconn.Listener, error) {
 	if protec == nil && ipnet.ForcePrivateNetwork {
 		log.Error("tried to listen with no Private Network Protector but usage" +
 			" of Private Networks is forced by the enviroment")
@@ -214,13 +219,14 @@ func WrapTransportListenerWithProtector(ctx context.Context, ml transport.Listen
 	}
 
 	l := &listener{
-		Listener: ml,
-		local:    local,
-		privk:    sk,
-		protec:   protec,
-		mux:      msmux.NewMultistreamMuxer(),
-		incoming: make(chan connErr, connAcceptBuffer),
-		ctx:      ctx,
+		Listener:    ml,
+		local:       local,
+		privk:       sk,
+		protec:      protec,
+		mux:         msmux.NewMultistreamMuxer(),
+		incoming:    make(chan connOrErr, connAcceptBuffer),
+		ctx:         ctx,
+		streamMuxer: pstpt,
 	}
 	l.proc = goprocessctx.WithContextAndTeardown(ctx, l.teardown)
 	l.catcher.IsTemp = func(e error) bool {
